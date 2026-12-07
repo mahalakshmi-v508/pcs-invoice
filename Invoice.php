@@ -6,6 +6,7 @@ class Invoice
     private $invoiceUserTable = 'invoice_user';
     private $invoiceOrderTable = 'invoice_order';
     private $invoiceOrderItemTable = 'invoice_order_item';
+    private $invoiceClientTable = 'invoice_client';
     /** @var mysqli */
     private $dbConnect;
     /** @var array<string, array<string, bool>> */
@@ -38,7 +39,12 @@ class Invoice
 
         $map = [];
         $tableSafe = mysqli_real_escape_string($this->dbConnect, $tableName);
-        $result = mysqli_query($this->dbConnect, "SHOW COLUMNS FROM `{$tableSafe}`");
+        try {
+            $result = mysqli_query($this->dbConnect, "SHOW COLUMNS FROM `{$tableSafe}`");
+        } catch (\mysqli_sql_exception $e) {
+            // Missing table (or no privilege): treat as having no columns.
+            $result = false;
+        }
         if ($result) {
             while ($row = mysqli_fetch_assoc($result)) {
                 $field = isset($row['Field']) ? (string) $row['Field'] : '';
@@ -86,6 +92,7 @@ class Invoice
 
         $tableOrder = $this->invoiceOrderTable;
         $tableItems = $this->invoiceOrderItemTable;
+        $clientTableExisted = $this->hasTableColumn($this->invoiceClientTable, 'client_key');
         $queries = [];
 
         if (!$this->hasTableColumn($tableOrder, 'currency')) {
@@ -113,50 +120,120 @@ class Invoice
             PRIMARY KEY (`id`),
             UNIQUE KEY `uq_invoice_number_reuse_no` (`invoice_no`)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci";
+        $queries[] = "CREATE TABLE IF NOT EXISTS `{$this->invoiceClientTable}` (
+            `id` INT NOT NULL AUTO_INCREMENT,
+            `user_id` INT NOT NULL,
+            `client_key` VARCHAR(191) COLLATE utf8mb4_general_ci NOT NULL,
+            `receiver_name` VARCHAR(150) COLLATE utf8mb4_general_ci DEFAULT NULL,
+            `receiver_address` TEXT COLLATE utf8mb4_general_ci,
+            `gst_no` VARCHAR(50) COLLATE utf8mb4_general_ci DEFAULT NULL,
+            `pan_no` VARCHAR(50) COLLATE utf8mb4_general_ci DEFAULT NULL,
+            `supply` VARCHAR(100) COLLATE utf8mb4_general_ci DEFAULT NULL,
+            `last_invoice_id` INT DEFAULT NULL,
+            `created_at` TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
+            `updated_at` TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            PRIMARY KEY (`id`),
+            UNIQUE KEY `uq_invoice_client_user_key` (`user_id`, `client_key`),
+            KEY `idx_invoice_client_user_name` (`user_id`, `receiver_name`),
+            KEY `idx_invoice_client_user_pan` (`user_id`, `pan_no`),
+            KEY `idx_invoice_client_user_gst` (`user_id`, `gst_no`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci";
 
         foreach ($queries as $sql) {
-            if (!mysqli_query($this->dbConnect, $sql)) {
-                error_log('PCS Invoice schema sync warning: ' . mysqli_error($this->dbConnect) . ' SQL=' . $sql);
+            try {
+                if (!mysqli_query($this->dbConnect, $sql)) {
+                    error_log('PCS Invoice schema sync warning: ' . mysqli_error($this->dbConnect) . ' SQL=' . $sql);
+                }
+            } catch (\mysqli_sql_exception $e) {
+                // Non-fatal: hosting may deny ALTER/CREATE on this database.
+                error_log('PCS Invoice schema sync warning: ' . $e->getMessage() . ' SQL=' . $sql);
             }
         }
 
         $this->clearTableColumnCache($tableOrder);
         $this->clearTableColumnCache($tableItems);
+        $this->clearTableColumnCache($this->invoiceClientTable);
+
+        // First deployment of the client table: import existing invoice
+        // customers so View Clients has data immediately.
+        if (!$clientTableExisted && $this->hasTableColumn($this->invoiceClientTable, 'client_key')) {
+            $this->backfillInvoiceClients();
+        }
 
         if ($this->hasTableColumn($tableOrder, 'invoice_date')) {
-            mysqli_query(
-                $this->dbConnect,
-                "UPDATE `{$tableOrder}` SET `invoice_date` = DATE(`created_at`) WHERE `invoice_date` IS NULL"
-            );
+            try {
+                mysqli_query(
+                    $this->dbConnect,
+                    "UPDATE `{$tableOrder}` SET `invoice_date` = DATE(`created_at`) WHERE `invoice_date` IS NULL"
+                );
+            } catch (\mysqli_sql_exception $e) {
+                error_log('PCS Invoice invoice_date backfill warning: ' . $e->getMessage());
+            }
         }
 
         if ($this->hasTableColumn($tableOrder, 'invoice_no')) {
-            $hasCurrency = $this->hasTableColumn($tableOrder, 'currency');
-            $hasGstType = $this->hasTableColumn($tableOrder, 'gst_type');
-            $numberExpr = "CONCAT('PCS', LPAD(id, 4, '0'))";
-            if ($hasCurrency && $hasGstType) {
-                // INR Without GST invoices use their own plain 0001 series.
-                $numberExpr = "CASE
-                    WHEN UPPER(currency) = 'INR' AND gst_type = 'without_gst' THEN LPAD(id, 4, '0')
-                    ELSE CONCAT('PCS', LPAD(id, 4, '0'))
-                END";
-            }
-            mysqli_query(
-                $this->dbConnect,
-                "UPDATE `{$tableOrder}` SET `invoice_no` = {$numberExpr}
-                 WHERE `invoice_no` IS NULL OR TRIM(`invoice_no`) = ''"
-            );
+            // Never derive invoice numbers from the AUTO_INCREMENT id. On live
+            // hosting the id can differ from the real series, which produced
+            // numbers such as PCS0078 for INR without-GST invoices.
+            $this->backfillMissingInvoiceNumbers();
         }
     }
 
+    /**
+     * Remove any legacy database trigger that writes invoice_order.invoice_no.
+     * Older deployments used a BEFORE INSERT trigger (and invoice_sequence
+     * table) that stamped PCS#### on every invoice, including INR without-GST
+     * invoices. That trigger overrides the number generated by PHP, so it must
+     * be removed before inserting a new invoice.
+     */
     private function removeLegacyInvoiceNumberTrigger()
     {
-        $sql = "DROP TRIGGER IF EXISTS `before_invoice_order_insert`";
-        if (!mysqli_query($this->dbConnect, $sql)) {
-            $message = 'Unable to remove the legacy invoice-number trigger: ' . mysqli_error($this->dbConnect);
-            $this->setLastDbError($message);
-            error_log('PCS Invoice trigger removal error: ' . mysqli_error($this->dbConnect));
-            return false;
+        $table = $this->invoiceOrderTable;
+        $triggerNames = [];
+
+        // SHOW TRIGGERS needs no SELECT privilege on information_schema, which
+        // some shared hosts deny (error #1044). It lists the triggers the DB
+        // user is allowed to manage on this database.
+        try {
+            $result = mysqli_query($this->dbConnect, 'SHOW TRIGGERS');
+            if ($result) {
+                while ($row = mysqli_fetch_assoc($result)) {
+                    if ((string) ($row['Table'] ?? '') !== $table) {
+                        continue;
+                    }
+                    $name = trim((string) ($row['Trigger'] ?? ''));
+                    $statement = (string) ($row['Statement'] ?? '');
+                    if ($name === '') {
+                        continue;
+                    }
+                    if ($name === 'before_invoice_order_insert'
+                        || stripos($statement, 'invoice_no') !== false
+                        || stripos($statement, 'invoice_sequence') !== false) {
+                        $triggerNames[] = $name;
+                    }
+                }
+                mysqli_free_result($result);
+            }
+        } catch (\mysqli_sql_exception $e) {
+            // Even SHOW TRIGGERS can be restricted; fall through to the
+            // known legacy trigger name below.
+            error_log('PCS Invoice trigger listing warning: ' . $e->getMessage());
+        }
+
+        // Always try the known legacy trigger name as well.
+        $triggerNames[] = 'before_invoice_order_insert';
+
+        foreach (array_unique($triggerNames) as $name) {
+            $escapedName = mysqli_real_escape_string($this->dbConnect, $name);
+            try {
+                if (!mysqli_query($this->dbConnect, "DROP TRIGGER IF EXISTS `{$escapedName}`")) {
+                    // Non-fatal: saveInvoice re-applies the generated number
+                    // after INSERT, so a protected trigger cannot change it.
+                    error_log('PCS Invoice trigger removal warning: ' . mysqli_error($this->dbConnect));
+                }
+            } catch (\mysqli_sql_exception $e) {
+                error_log('PCS Invoice trigger removal warning: ' . $e->getMessage());
+            }
         }
 
         return true;
@@ -218,7 +295,7 @@ class Invoice
 
     private function normalizeGstType($gstType, $currency)
     {
-        $gstType = trim((string) $gstType);
+        $gstType = strtolower(trim((string) $gstType));
         if ($currency !== 'INR') {
             return 'without_gst';
         }
@@ -289,12 +366,12 @@ class Invoice
     private function usesWithoutGstNumberSeries($currency, $gstType)
     {
         return strtoupper(trim((string) $currency)) === 'INR'
-            && trim((string) $gstType) === 'without_gst';
+            && strtolower(trim((string) $gstType)) === 'without_gst';
     }
 
     /**
      * Highest numeric sequence from invoice_order.invoice_no (not id, not COUNT).
-     * Without-GST INR invoices are counted separately from the PCS series.
+     * Without-GST INR invoices use a separate plain 0001 series.
      */
     private function getMaxInvoiceSequenceNumber($currency = 'INR', $gstType = 'with_gst')
     {
@@ -304,21 +381,16 @@ class Invoice
         }
 
         if ($this->usesWithoutGstNumberSeries($currency, $gstType)) {
-            if (
-                !$this->hasTableColumn($table, 'currency')
-                || !$this->hasTableColumn($table, 'gst_type')
-            ) {
-                return 0;
-            }
+            // Count every plain numeric number, even when that invoice has
+            // since been edited to with_gst. Otherwise the same number is
+            // handed out twice (live had 0002 stored on a with_gst invoice).
             $sql = "SELECT MAX(CAST(invoice_no AS UNSIGNED)) AS last_invoice
                     FROM `{$table}`
-                    WHERE UPPER(currency) = 'INR'
-                      AND gst_type = 'without_gst'
-                      AND invoice_no REGEXP '^[0-9]+$'";
+                    WHERE invoice_no REGEXP '^[0-9]+$'";
         } else {
             $sql = "SELECT MAX(CAST(SUBSTRING(invoice_no, 4) AS UNSIGNED)) AS last_invoice
                     FROM `{$table}`
-                    WHERE invoice_no LIKE 'PCS%'";
+                    WHERE invoice_no REGEXP '^PCS[0-9]+$'";
         }
 
         $result = mysqli_query($this->dbConnect, $sql);
@@ -331,6 +403,28 @@ class Invoice
         mysqli_free_result($result);
 
         return intval($row['last_invoice'] ?? 0);
+    }
+
+    /** True when invoice_order already stores this exact invoice_no. */
+    private function invoiceNumberExists($invoiceNo)
+    {
+        $invoiceNo = trim((string) $invoiceNo);
+        if ($invoiceNo === '' || !$this->hasTableColumn($this->invoiceOrderTable, 'invoice_no')) {
+            return false;
+        }
+
+        $escaped = mysqli_real_escape_string($this->dbConnect, $invoiceNo);
+        $sql = "SELECT 1 FROM `{$this->invoiceOrderTable}`
+                WHERE invoice_no = '{$escaped}'
+                LIMIT 1";
+        $result = mysqli_query($this->dbConnect, $sql);
+        if (!$result) {
+            error_log('PCS Invoice invoiceNumberExists error: ' . mysqli_error($this->dbConnect));
+            return false;
+        }
+        $exists = mysqli_num_rows($result) > 0;
+        mysqli_free_result($result);
+        return $exists;
     }
 
     private function getReusableGstInvoiceNumber()
@@ -364,18 +458,104 @@ class Invoice
      */
     public function getNextInvoiceNumber($currency = 'INR', $gstType = 'with_gst')
     {
-        if (!$this->usesWithoutGstNumberSeries($currency, $gstType)) {
+        $usesPlainSeries = $this->usesWithoutGstNumberSeries($currency, $gstType);
+
+        if (!$usesPlainSeries) {
             $reusableNumber = $this->getReusableGstInvoiceNumber();
-            if ($reusableNumber !== null) {
+            if (is_string($reusableNumber)
+                && trim($reusableNumber) !== ''
+                && !$this->invoiceNumberExists($reusableNumber)
+            ) {
                 return $reusableNumber;
             }
         }
 
-        $nextSequence = $this->getMaxInvoiceSequenceNumber($currency, $gstType) + 1;
-        if ($this->usesWithoutGstNumberSeries($currency, $gstType)) {
-            return $this->formatWithoutGstInvoiceNumber($nextSequence);
+        $sequence = $this->getMaxInvoiceSequenceNumber($currency, $gstType);
+        do {
+            $sequence++;
+            $candidate = $usesPlainSeries
+                ? $this->formatWithoutGstInvoiceNumber($sequence)
+                : $this->formatInvoiceNumber($sequence);
+        } while ($this->invoiceNumberExists($candidate));
+
+        return $candidate;
+    }
+
+    /**
+     * Fill invoice_no for legacy/quotation rows that were inserted without a
+     * number. Numbers are allocated from the correct series in insert order;
+     * they are never derived from the row id.
+     */
+    private function backfillMissingInvoiceNumbers()
+    {
+        $table = $this->invoiceOrderTable;
+        if (!$this->hasTableColumn($table, 'invoice_no')) {
+            return;
         }
-        return $this->formatInvoiceNumber($nextSequence);
+
+        $sql = "SELECT id, currency, gst_type
+                FROM `{$table}`
+                WHERE invoice_no IS NULL OR TRIM(invoice_no) = ''
+                ORDER BY id ASC";
+        $result = mysqli_query($this->dbConnect, $sql);
+        if (!$result) {
+            error_log('PCS Invoice backfill lookup error: ' . mysqli_error($this->dbConnect));
+            return;
+        }
+
+        $rows = [];
+        while ($row = mysqli_fetch_assoc($result)) {
+            $rows[] = $row;
+        }
+        mysqli_free_result($result);
+
+        $hasCurrency = $this->hasTableColumn($table, 'currency');
+        $hasGstType = $this->hasTableColumn($table, 'gst_type');
+
+        foreach ($rows as $row) {
+            $currency = $hasCurrency ? trim((string) ($row['currency'] ?? '')) : 'INR';
+            $gstType = $hasGstType ? trim((string) ($row['gst_type'] ?? '')) : 'with_gst';
+            if ($currency === '') {
+                $currency = 'INR';
+            }
+            if ($gstType === '') {
+                $gstType = 'with_gst';
+            }
+
+            $invoiceNo = $this->getNextInvoiceNumber($currency, $gstType);
+            if (!is_string($invoiceNo) || trim($invoiceNo) === '') {
+                continue;
+            }
+
+            $escapedNumber = mysqli_real_escape_string($this->dbConnect, $invoiceNo);
+            $id = intval($row['id']);
+            $updateSql = "UPDATE `{$table}` SET invoice_no = '{$escapedNumber}'
+                          WHERE id = {$id}
+                            AND (invoice_no IS NULL OR TRIM(invoice_no) = '')";
+            if (!mysqli_query($this->dbConnect, $updateSql)) {
+                error_log('PCS Invoice backfill update error: ' . mysqli_error($this->dbConnect));
+                continue;
+            }
+
+            if (!$this->usesWithoutGstNumberSeries($currency, $gstType)) {
+                mysqli_query(
+                    $this->dbConnect,
+                    "DELETE FROM `invoice_number_reuse` WHERE invoice_no = '{$escapedNumber}'"
+                );
+            }
+        }
+    }
+
+    /**
+     * Maintenance entry point: sync columns, remove legacy triggers and fill
+     * any missing invoice numbers. Safe to run repeatedly.
+     */
+    public function repairInvoiceNumbers()
+    {
+        $this->ensureInvoiceSchema();
+        $this->removeLegacyInvoiceNumberTrigger();
+        $this->backfillMissingInvoiceNumbers();
+        return true;
     }
 
     /** Display number from stored invoice_no only (never AUTO_INCREMENT id). */
@@ -495,9 +675,10 @@ class Invoice
     {
         $this->setLastDbError('');
         $this->ensureInvoiceSchema();
-        if (!$this->removeLegacyInvoiceNumberTrigger()) {
-            return false;
-        }
+        // Best effort: remove legacy triggers that overwrite invoice_no.
+        // The number is also re-applied after the INSERT below, so a trigger
+        // that cannot be dropped (host permissions) can never win.
+        $this->removeLegacyInvoiceNumberTrigger();
         $currency = $this->normalizeCurrency($POST['currency'] ?? 'INR');
         $gstType = $this->normalizeGstType($POST['gst_type'] ?? 'with_gst', $currency);
 
@@ -588,6 +769,17 @@ class Invoice
             return false;
         }
         $lastInsertId = mysqli_insert_id($this->dbConnect);
+
+        // Re-apply the number generated by PHP. This guarantees the stored
+        // number even if a legacy trigger fired during INSERT and could not
+        // be dropped.
+        $forceNumberSql = "UPDATE {$this->invoiceOrderTable}
+                           SET invoice_no = '{$nextInvoiceNo}'
+                           WHERE id = '" . intval($lastInsertId) . "'";
+        if (!mysqli_query($this->dbConnect, $forceNumberSql)) {
+            error_log('PCS Invoice could not apply the generated invoice number: ' . mysqli_error($this->dbConnect));
+        }
+
         if (!$this->usesWithoutGstNumberSeries($currency, $gstType)) {
             $escapedInvoiceNo = mysqli_real_escape_string($this->dbConnect, $nextInvoiceNo);
             $consumeSql = "DELETE FROM `invoice_number_reuse` WHERE invoice_no = '{$escapedInvoiceNo}'";
@@ -609,6 +801,22 @@ class Invoice
             $this->setLastDbError('Save failed while setting receiver code: ' . mysqli_error($this->dbConnect));
             error_log('PCS Invoice saveInvoice receiver_id update error: ' . mysqli_error($this->dbConnect));
             return false;
+        }
+
+        // Keep the client master in sync. A failure here must never lose the
+        // invoice that was just saved.
+        try {
+            $this->upsertInvoiceClient(
+                $userId,
+                $receiverName,
+                $receiverAddress,
+                $gstNo,
+                $panNo,
+                $supply,
+                $lastInsertId
+            );
+        } catch (\Throwable $e) {
+            error_log('PCS Invoice client sync warning: ' . $e->getMessage());
         }
 
         $monthColumn = $this->getInvoiceItemMonthColumnName();
@@ -739,6 +947,21 @@ class Invoice
                 error_log('PCS Invoice updateInvoice item insert error: ' . mysqli_error($this->dbConnect) . ' SQL=' . $sqlInsertItem);
                 return false;
             }
+        }
+
+        // Keep the client master in sync with edited customer details.
+        try {
+            $this->upsertInvoiceClient(
+                $userId,
+                $receiverName,
+                $receiverAddress,
+                $gstNo,
+                $panNo,
+                $supply,
+                $invoiceId
+            );
+        } catch (\Throwable $e) {
+            error_log('PCS Invoice client sync warning: ' . $e->getMessage());
         }
 
         return true;
@@ -1020,18 +1243,243 @@ class Invoice
         return $this->getData($sql);
     }
 
-    public function getClientList($search = '', $page = 1, $perPage = 10)
+    /**
+     * Stable identity for a client master row. The customer name is the key
+     * so the same client never appears twice in View Clients; PAN/GST are
+     * still used to find and merge an existing row.
+     */
+    private function buildInvoiceClientKey($receiverName, $gstNo, $panNo)
     {
-        $userId = $this->getCurrentUserId();
-        if ($userId <= 0) {
-            return [
-                'clients' => [],
-                'total' => 0,
-                'totalPages' => 1,
-                'currentPage' => 1
-            ];
+        return 'NAME:' . strtoupper(trim((string) $receiverName));
+    }
+
+    /** SQL version of buildInvoiceClientKey() so backfill matches PHP upserts. */
+    private function invoiceClientKeySql($alias)
+    {
+        $prefix = $alias !== '' ? $alias . '.' : '';
+        return "CONCAT('NAME:', UPPER(TRIM(IFNULL({$prefix}receiver_name, ''))))";
+    }
+
+    private function findInvoiceClientId($userId, $receiverName, $gstNo, $panNo)
+    {
+        $lookups = [];
+        if (trim((string) $panNo) !== '') {
+            $lookups[] = ['pan_no', strtoupper(trim((string) $panNo))];
+        }
+        if (trim((string) $gstNo) !== '') {
+            $lookups[] = ['gst_no', strtoupper(trim((string) $gstNo))];
+        }
+        if (trim((string) $receiverName) !== '') {
+            $lookups[] = ['receiver_name', strtoupper(trim((string) $receiverName))];
         }
 
+        foreach ($lookups as $lookup) {
+            $column = $lookup[0];
+            $value = $lookup[1];
+            $sql = "SELECT id FROM `{$this->invoiceClientTable}`
+                    WHERE user_id = ? AND UPPER(TRIM(`{$column}`)) = ?
+                    LIMIT 1";
+            $stmt = mysqli_prepare($this->dbConnect, $sql);
+            if (!$stmt) {
+                continue;
+            }
+            mysqli_stmt_bind_param($stmt, 'is', $userId, $value);
+            if (mysqli_stmt_execute($stmt)) {
+                mysqli_stmt_bind_result($stmt, $foundId);
+                $foundId = 0;
+                if (mysqli_stmt_fetch($stmt)) {
+                    mysqli_stmt_close($stmt);
+                    return intval($foundId);
+                }
+            }
+            mysqli_stmt_close($stmt);
+        }
+
+        return 0;
+    }
+
+    private function findInvoiceClientIdByKey($userId, $clientKey)
+    {
+        $sql = "SELECT id FROM `{$this->invoiceClientTable}`
+                WHERE user_id = ? AND client_key = ?
+                LIMIT 1";
+        $stmt = mysqli_prepare($this->dbConnect, $sql);
+        if (!$stmt) {
+            return 0;
+        }
+        mysqli_stmt_bind_param($stmt, 'is', $userId, $clientKey);
+        $foundId = 0;
+        if (mysqli_stmt_execute($stmt)) {
+            mysqli_stmt_bind_result($stmt, $foundId);
+            if (!mysqli_stmt_fetch($stmt)) {
+                $foundId = 0;
+            }
+        }
+        mysqli_stmt_close($stmt);
+        return intval($foundId);
+    }
+
+    private function deleteInvoiceClientRow($userId, $clientId)
+    {
+        $sql = "DELETE FROM `{$this->invoiceClientTable}` WHERE id = ? AND user_id = ?";
+        $stmt = mysqli_prepare($this->dbConnect, $sql);
+        if (!$stmt) {
+            return;
+        }
+        mysqli_stmt_bind_param($stmt, 'ii', $clientId, $userId);
+        mysqli_stmt_execute($stmt);
+        mysqli_stmt_close($stmt);
+    }
+
+    /**
+     * Insert or refresh one customer in the client master. Runs after every
+     * invoice save/edit; failures never block the invoice itself.
+     */
+    private function upsertInvoiceClient($userId, $receiverName, $receiverAddress, $gstNo, $panNo, $supply, $invoiceId)
+    {
+        $userId = intval($userId);
+        $receiverName = trim((string) $receiverName);
+        if ($userId <= 0 || $receiverName === '') {
+            return;
+        }
+        if (!$this->hasTableColumn($this->invoiceClientTable, 'client_key')) {
+            return;
+        }
+
+        $receiverAddress = (string) $receiverAddress;
+        $gstNo = trim((string) $gstNo);
+        $panNo = trim((string) $panNo);
+        $supply = trim((string) $supply);
+        $invoiceId = intval($invoiceId);
+
+        $clientKey = $this->buildInvoiceClientKey($receiverName, $gstNo, $panNo);
+        $existingId = $this->findInvoiceClientId($userId, $receiverName, $gstNo, $panNo);
+        $keyOwnerId = $this->findInvoiceClientIdByKey($userId, $clientKey);
+
+        if ($existingId > 0 && $keyOwnerId > 0 && $existingId !== $keyOwnerId) {
+            // The customer is stored under an older identity (for example
+            // before a PAN was added). Keep the row that owns the new key.
+            $this->deleteInvoiceClientRow($userId, $existingId);
+            $existingId = $keyOwnerId;
+        }
+        if ($existingId <= 0) {
+            $existingId = $keyOwnerId;
+        }
+
+        if ($existingId > 0) {
+            $sql = "UPDATE `{$this->invoiceClientTable}`
+                    SET client_key = ?, receiver_name = ?, receiver_address = ?,
+                        gst_no = ?, pan_no = ?, supply = ?, last_invoice_id = ?,
+                        updated_at = NOW()
+                    WHERE id = ? AND user_id = ?";
+            $stmt = mysqli_prepare($this->dbConnect, $sql);
+            if (!$stmt) {
+                return;
+            }
+            mysqli_stmt_bind_param($stmt, 'ssssssiii', $clientKey, $receiverName, $receiverAddress, $gstNo, $panNo, $supply, $invoiceId, $existingId, $userId);
+            mysqli_stmt_execute($stmt);
+            mysqli_stmt_close($stmt);
+            return;
+        }
+
+        $sql = "INSERT INTO `{$this->invoiceClientTable}`
+                (user_id, client_key, receiver_name, receiver_address, gst_no, pan_no, supply, last_invoice_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON DUPLICATE KEY UPDATE
+                    receiver_name = VALUES(receiver_name),
+                    receiver_address = VALUES(receiver_address),
+                    gst_no = VALUES(gst_no),
+                    pan_no = VALUES(pan_no),
+                    supply = VALUES(supply),
+                    last_invoice_id = VALUES(last_invoice_id),
+                    updated_at = NOW()";
+        $stmt = mysqli_prepare($this->dbConnect, $sql);
+        if (!$stmt) {
+            return;
+        }
+        mysqli_stmt_bind_param($stmt, 'issssssi', $userId, $clientKey, $receiverName, $receiverAddress, $gstNo, $panNo, $supply, $invoiceId);
+        mysqli_stmt_execute($stmt);
+        mysqli_stmt_close($stmt);
+    }
+
+    /**
+     * Rebuild the client master from invoice history. $userId = 0 means every
+     * user. Safe to run repeatedly.
+     */
+    public function backfillInvoiceClients($userId = 0)
+    {
+        if (!$this->hasTableColumn($this->invoiceClientTable, 'client_key')) {
+            return false;
+        }
+
+        $userId = intval($userId);
+        $outerUserFilter = $userId > 0 ? " AND io.user_id = {$userId}" : '';
+        $innerUserFilter = $userId > 0 ? " AND i.user_id = {$userId}" : '';
+        $keyOuter = $this->invoiceClientKeySql('io');
+        $keyInner = $this->invoiceClientKeySql('i');
+
+        $sql = "INSERT INTO `{$this->invoiceClientTable}`
+                (user_id, client_key, receiver_name, receiver_address, gst_no, pan_no, supply, last_invoice_id)
+                SELECT io.user_id, {$keyOuter}, io.receiver_name, io.receiver_address,
+                       io.gst_no, io.pan_no, io.supply, io.id
+                FROM `{$this->invoiceOrderTable}` io
+                INNER JOIN (
+                    SELECT i.user_id, {$keyInner} AS client_key, MAX(i.id) AS latest_id
+                    FROM `{$this->invoiceOrderTable}` i
+                    WHERE TRIM(IFNULL(i.receiver_name, '')) <> ''{$innerUserFilter}
+                    GROUP BY i.user_id, client_key
+                ) latest ON latest.latest_id = io.id
+                WHERE 1 = 1{$outerUserFilter}
+                ON DUPLICATE KEY UPDATE
+                    receiver_name = VALUES(receiver_name),
+                    receiver_address = VALUES(receiver_address),
+                    gst_no = VALUES(gst_no),
+                    pan_no = VALUES(pan_no),
+                    supply = VALUES(supply),
+                    last_invoice_id = VALUES(last_invoice_id),
+                    updated_at = NOW()";
+
+        try {
+            if (!mysqli_query($this->dbConnect, $sql)) {
+                error_log('PCS Invoice client backfill warning: ' . mysqli_error($this->dbConnect));
+                return false;
+            }
+        } catch (\mysqli_sql_exception $e) {
+            error_log('PCS Invoice client backfill warning: ' . $e->getMessage());
+            return false;
+        }
+
+        return true;
+    }
+
+    private function ensureUserInvoiceClients($userId)
+    {
+        $userId = intval($userId);
+        if ($userId <= 0 || !$this->hasTableColumn($this->invoiceClientTable, 'client_key')) {
+            return;
+        }
+
+        $sql = "SELECT COUNT(*) FROM `{$this->invoiceClientTable}` WHERE user_id = ?";
+        $stmt = mysqli_prepare($this->dbConnect, $sql);
+        if (!$stmt) {
+            return;
+        }
+        mysqli_stmt_bind_param($stmt, 'i', $userId);
+        $count = 0;
+        if (mysqli_stmt_execute($stmt)) {
+            mysqli_stmt_bind_result($stmt, $count);
+            mysqli_stmt_fetch($stmt);
+        }
+        mysqli_stmt_close($stmt);
+
+        if (intval($count) <= 0) {
+            $this->backfillInvoiceClients($userId);
+        }
+    }
+
+    /** Legacy View Clients source, used only when the client table is unavailable. */
+    private function getClientListFromInvoiceHistory($userId, $search, $page, $perPage)
+    {
         $page = max(1, intval($page));
         $perPage = max(1, intval($perPage));
         $search = trim((string) $search);
@@ -1063,29 +1511,22 @@ class Invoice
                 WHERE $baseWhere
                 GROUP BY $uniqueExpr
             ) dedup";
-
         $countStmt = mysqli_prepare($this->dbConnect, $countSql);
         if (!$countStmt) {
-            return [
-                'clients' => [],
-                'total' => 0,
-                'totalPages' => 1,
-                'currentPage' => 1
-            ];
+            return ['clients' => [], 'total' => 0, 'totalPages' => 1, 'currentPage' => 1];
         }
-
         if ($hasSearch) {
-            mysqli_stmt_bind_param($countStmt, "isss", $userId, $searchLike, $searchLike, $searchLike);
+            mysqli_stmt_bind_param($countStmt, 'isss', $userId, $searchLike, $searchLike, $searchLike);
         } else {
-            mysqli_stmt_bind_param($countStmt, "i", $userId);
+            mysqli_stmt_bind_param($countStmt, 'i', $userId);
         }
-
         mysqli_stmt_execute($countStmt);
+        $totalClients = 0;
         mysqli_stmt_bind_result($countStmt, $totalClients);
         mysqli_stmt_fetch($countStmt);
         mysqli_stmt_close($countStmt);
 
-        $total = intval($totalClients ?? 0);
+        $total = intval($totalClients);
         $totalPages = max(1, (int) ceil($total / $perPage));
         if ($page > $totalPages) {
             $page = $totalPages;
@@ -1102,7 +1543,111 @@ class Invoice
             ) dedup ON dedup.latest_id = io.id
             ORDER BY io.created_at DESC, io.id DESC
             LIMIT ?, ?";
+        $listStmt = mysqli_prepare($this->dbConnect, $listSql);
+        if (!$listStmt) {
+            return ['clients' => [], 'total' => $total, 'totalPages' => $totalPages, 'currentPage' => $page];
+        }
+        if ($hasSearch) {
+            mysqli_stmt_bind_param($listStmt, 'isssii', $userId, $searchLike, $searchLike, $searchLike, $offset, $perPage);
+        } else {
+            mysqli_stmt_bind_param($listStmt, 'iii', $userId, $offset, $perPage);
+        }
+        mysqli_stmt_execute($listStmt);
+        mysqli_stmt_bind_result($listStmt, $receiverName, $receiverAddress, $gstNo, $panNo, $createdAt);
 
+        $clients = [];
+        while (mysqli_stmt_fetch($listStmt)) {
+            $clients[] = [
+                'receiver_name' => (string) $receiverName,
+                'receiver_address' => (string) $receiverAddress,
+                'gst_no' => (string) $gstNo,
+                'pan_no' => (string) $panNo,
+                'created_at' => (string) $createdAt
+            ];
+        }
+        mysqli_stmt_close($listStmt);
+
+        return [
+            'clients' => $clients,
+            'total' => $total,
+            'totalPages' => $totalPages,
+            'currentPage' => $page
+        ];
+    }
+
+    public function getClientList($search = '', $page = 1, $perPage = 10)
+    {
+        $userId = $this->getCurrentUserId();
+        if ($userId <= 0) {
+            return [
+                'clients' => [],
+                'total' => 0,
+                'totalPages' => 1,
+                'currentPage' => 1
+            ];
+        }
+
+        $this->ensureInvoiceSchema();
+        if (!$this->hasTableColumn($this->invoiceClientTable, 'client_key')) {
+            return $this->getClientListFromInvoiceHistory($userId, $search, $page, $perPage);
+        }
+
+        try {
+            $this->ensureUserInvoiceClients($userId);
+        } catch (\mysqli_sql_exception $e) {
+            error_log('PCS Invoice client list warning: ' . $e->getMessage());
+        }
+
+        $page = max(1, intval($page));
+        $perPage = max(1, intval($perPage));
+        $search = trim((string) $search);
+        $hasSearch = $search !== '';
+        $searchLike = '%' . $search . '%';
+
+        $baseWhere = "user_id = ?";
+        if ($hasSearch) {
+            $baseWhere .= " AND (
+                receiver_name LIKE ?
+                OR gst_no LIKE ?
+                OR pan_no LIKE ?
+            )";
+        }
+
+        $countSql = "SELECT COUNT(*) AS total_clients
+                     FROM `{$this->invoiceClientTable}`
+                     WHERE $baseWhere";
+        $countStmt = mysqli_prepare($this->dbConnect, $countSql);
+        if (!$countStmt) {
+            return [
+                'clients' => [],
+                'total' => 0,
+                'totalPages' => 1,
+                'currentPage' => 1
+            ];
+        }
+        if ($hasSearch) {
+            mysqli_stmt_bind_param($countStmt, 'isss', $userId, $searchLike, $searchLike, $searchLike);
+        } else {
+            mysqli_stmt_bind_param($countStmt, 'i', $userId);
+        }
+        mysqli_stmt_execute($countStmt);
+        $totalClients = 0;
+        mysqli_stmt_bind_result($countStmt, $totalClients);
+        mysqli_stmt_fetch($countStmt);
+        mysqli_stmt_close($countStmt);
+
+        $total = intval($totalClients);
+        $totalPages = max(1, (int) ceil($total / $perPage));
+        if ($page > $totalPages) {
+            $page = $totalPages;
+        }
+        $offset = ($page - 1) * $perPage;
+
+        $listSql = "SELECT receiver_name, receiver_address, gst_no, pan_no, created_at
+                    FROM `{$this->invoiceClientTable}`
+                    WHERE $baseWhere
+                    ORDER BY updated_at DESC, id DESC
+                    LIMIT ?, ?";
         $listStmt = mysqli_prepare($this->dbConnect, $listSql);
         if (!$listStmt) {
             return [
@@ -1112,13 +1657,11 @@ class Invoice
                 'currentPage' => $page
             ];
         }
-
         if ($hasSearch) {
-            mysqli_stmt_bind_param($listStmt, "isssii", $userId, $searchLike, $searchLike, $searchLike, $offset, $perPage);
+            mysqli_stmt_bind_param($listStmt, 'isssii', $userId, $searchLike, $searchLike, $searchLike, $offset, $perPage);
         } else {
-            mysqli_stmt_bind_param($listStmt, "iii", $userId, $offset, $perPage);
+            mysqli_stmt_bind_param($listStmt, 'iii', $userId, $offset, $perPage);
         }
-
         mysqli_stmt_execute($listStmt);
         mysqli_stmt_bind_result($listStmt, $receiverName, $receiverAddress, $gstNo, $panNo, $createdAt);
 
@@ -1171,6 +1714,44 @@ class Invoice
         }
 
         $like = '%' . $searchTerm . '%';
+        $this->ensureInvoiceSchema();
+
+        // Preferred source: the client master, which deduplicates customers
+        // and holds the latest saved details for each one.
+        if ($this->hasTableColumn($this->invoiceClientTable, 'client_key')) {
+            try {
+                $this->ensureUserInvoiceClients($userId);
+                $sql = "SELECT receiver_name, receiver_address, gst_no, pan_no, supply
+                        FROM `{$this->invoiceClientTable}`
+                        WHERE user_id = ? AND receiver_name LIKE ? AND receiver_name <> ''
+                        ORDER BY receiver_name ASC, updated_at DESC
+                        LIMIT $limit";
+                $stmt = mysqli_prepare($this->dbConnect, $sql);
+                if ($stmt) {
+                    mysqli_stmt_bind_param($stmt, 'is', $userId, $like);
+                    if (mysqli_stmt_execute($stmt)
+                        && mysqli_stmt_bind_result($stmt, $receiverName, $receiverAddress, $gstNo, $panNo, $supply)) {
+                        $customers = [];
+                        while (mysqli_stmt_fetch($stmt)) {
+                            $customers[] = [
+                                'receiver_name' => trim((string) $receiverName),
+                                'receiver_address' => (string) $receiverAddress,
+                                'gst_no' => (string) $gstNo,
+                                'pan_no' => (string) $panNo,
+                                'supply' => (string) $supply
+                            ];
+                        }
+                        mysqli_stmt_close($stmt);
+                        return $customers;
+                    }
+                    mysqli_stmt_close($stmt);
+                }
+            } catch (\Throwable $e) {
+                error_log('PCS Invoice customer suggestion warning: ' . $e->getMessage());
+            }
+        }
+
+        // Fallback for hosts where the client table could not be created.
         $clientKeyExpr = "CASE
                             WHEN TRIM(COALESCE(pan_no, '')) <> '' THEN CONCAT('PAN:', UPPER(TRIM(pan_no)))
                             WHEN TRIM(COALESCE(gst_no, '')) <> '' THEN CONCAT('GST:', UPPER(TRIM(gst_no)))

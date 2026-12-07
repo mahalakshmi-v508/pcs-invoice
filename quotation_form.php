@@ -211,6 +211,7 @@ $customerSuggestions = isset($customerSuggestions) && is_array($customerSuggesti
                     <table class="table table-bordered quotation-items-table">
                         <thead>
                             <tr>
+                                <th style="width: 45px;" class="text-center align-middle">#</th>
                                 <th style="width: 45px;" class="text-center align-middle">
                                     <div class="form-check m-0">
                                         <input type="checkbox" class="form-check-input" id="checkAll">
@@ -248,6 +249,7 @@ $customerSuggestions = isset($customerSuggestions) && is_array($customerSuggesti
                                 $totals['discount'] += $appliedDiscount;
                             ?>
                                 <tr class="item-row">
+                                    <td class="row-index text-center align-middle"><?php echo $index + 1; ?></td>
                                     <td class="text-center align-middle">
                                         <div class="form-check m-0">
                                             <input type="checkbox" class="form-check-input itemRow"
@@ -293,6 +295,7 @@ $customerSuggestions = isset($customerSuggestions) && is_array($customerSuggesti
 
                 <template id="quotationItemTemplate">
                     <tr class="item-row">
+                        <td class="row-index text-center align-middle">1</td>
                         <td class="text-center align-middle">
                             <div class="form-check m-0">
                                 <input type="checkbox" class="form-check-input itemRow" id="quotationItemRow_1">

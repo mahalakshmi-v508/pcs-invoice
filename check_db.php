@@ -50,14 +50,28 @@ $r = $c->query("SHOW COLUMNS FROM invoice_order LIKE 'invoice_no'");
 if ($r->num_rows == 0) {
     if ($c->query("ALTER TABLE invoice_order ADD invoice_no VARCHAR(20) NULL AFTER id")) {
         echo "Added invoice_no\n";
-        $c->query("UPDATE invoice_order SET invoice_no = CASE
-            WHEN UPPER(currency) = 'INR' AND gst_type = 'without_gst' THEN LPAD(id, 4, '0')
-            ELSE CONCAT('PCS', LPAD(id, 4, '0'))
-        END WHERE invoice_no IS NULL OR TRIM(invoice_no) = ''");
     } else {
         echo "Error adding invoice_no: " . $c->error . "\n";
     }
 } else {
     echo "invoice_no exists\n";
+}
+
+// Repair numbering safely: remove any legacy trigger that overwrites
+// invoice_no and fill only missing numbers from the correct series. Never
+// derive invoice numbers from the AUTO_INCREMENT id.
+require_once __DIR__ . '/Invoice.php';
+$invoiceService = new Invoice();
+$invoiceService->repairInvoiceNumbers();
+$invoiceService->backfillInvoiceClients();
+
+echo "Without-GST next number: " . $invoiceService->getNextInvoiceNumber('INR', 'without_gst') . "\n";
+echo "GST next number: " . $invoiceService->getNextInvoiceNumber('INR', 'with_gst') . "\n";
+
+$clientTable = $c->query("SHOW TABLES LIKE 'invoice_client'");
+if ($clientTable && $clientTable->num_rows > 0) {
+    $clientCount = $c->query("SELECT COUNT(*) AS total FROM invoice_client");
+    $clientRow = $clientCount ? $clientCount->fetch_assoc() : null;
+    echo "Client master rows: " . intval($clientRow['total'] ?? 0) . "\n";
 }
 ?>

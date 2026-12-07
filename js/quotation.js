@@ -226,6 +226,10 @@
 
         function renumberRows() {
             rows().forEach(function (row, index) {
+                var numberCell = row.querySelector('.row-index');
+                if (numberCell) {
+                    numberCell.textContent = index + 1;
+                }
                 var checkbox = row.querySelector('.itemRow');
                 if (checkbox) {
                     checkbox.id = 'quotationItemRow_' + (index + 1);
